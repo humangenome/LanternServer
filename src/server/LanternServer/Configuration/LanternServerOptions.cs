@@ -84,9 +84,9 @@ public sealed class LanternServerOptions
     /// </summary>
     public string GameExecutablePath { get; set; } = "";
 
-    public string GameUserDir { get; set; } = @"C:\Lantern\userdir";
+    public string GameUserDir { get; set; } = ServerFolders.DefaultGameUserDir;
 
-    public string SaveDir { get; set; } = @"C:\Lantern\saves";
+    public string SaveDir { get; set; } = ServerFolders.DefaultSaveDir;
 
     /// <summary>
     /// Optional path to a single-line file containing the PID of the game

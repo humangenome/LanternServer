@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace Lantern.SourceQuery;
@@ -9,7 +10,14 @@ namespace Lantern.SourceQuery;
 /// Source A2S query responder. Implements the subset of the Source query
 /// protocol GameTracker, ServerMonkey, BattleMetrics, and stock browsers rely on:
 /// A2S_INFO, A2S_PLAYER, A2S_RULES, all gated by the standard challenge-response
-/// anti-spoof handshake.
+/// anti-spoof handshake (A2S_INFO too, as Valve's own servers have done since 2020).
+///
+/// A request without a valid challenge only ever gets the 9-byte challenge reply, which is
+/// smaller than the request, so a forged sender address cannot turn the server into an
+/// amplifier. Challenges are worked out from the asker's address and the time (a keyed
+/// hash), so nothing is stored per asker. On top of that each address gets a small reply
+/// budget (<see cref="ReplyLimits"/>); past it, queries from that address are dropped
+/// until the budget refills.
 ///
 /// Spec: https://developer.valvesoftware.com/wiki/Server_queries
 /// </summary>
@@ -21,43 +29,89 @@ public sealed class SourceQueryServer : IDisposable
     private readonly Func<IReadOnlyList<KeyValuePair<string, string>>> _rulesProvider;
     private readonly Func<bool> _availabilityProvider;
     private readonly Action<string, string>? _queryObserver;
-    // Issued challenges, oldest first, with an index by address. Only the receive loop touches them.
-    // A challenge lives ChallengeLifetime and the table holds at most MaxChallenges (oldest dropped
-    // first): the table used to keep every address that ever asked, forever, so a spray of challenge
-    // requests (spoofed source addresses cost nothing over UDP) grew it without end.
-    private readonly Dictionary<IPEndPoint, LinkedListNode<IssuedChallenge>> _challenges = new();
-    private readonly LinkedList<IssuedChallenge> _challengeOrder = new();
-    private readonly Random _challengeRng = new();
+    private readonly Action<string>? _notice;
+    private readonly byte[] _challengeKey = RandomNumberGenerator.GetBytes(32);
+    private readonly Func<long> _nowMs;
+    private readonly ReplyLimits _limits;
+    private readonly Dictionary<IPAddress, ReplyBudget> _budgets = new();
+    private long _lastSweepMs = long.MinValue;
+    private long _lastIdleSweepMs = long.MinValue;
+    private long _noticeWindowStartMs = long.MinValue;
+    private int _refusedThisWindow;
+    private long _repliesRefused;
     private CancellationTokenSource? _cts;
-    internal const int MaxChallenges = 4096;
-    internal static readonly TimeSpan ChallengeLifetime = TimeSpan.FromSeconds(30);
-    internal TimeProvider Clock { get; init; } = TimeProvider.System;
-    internal int ChallengeCount => _challenges.Count;
-
-    private readonly record struct IssuedChallenge(IPEndPoint From, int Value, DateTimeOffset IssuedAt);
     private Task? _loop;
+    private int _closedPortReports;
+
+    // Windows turns an ICMP "port unreachable" for an earlier reply into a "connection reset" error on
+    // a later receive (SIO_UDP_CONNRESET), and a TTL-expired one into "network reset" (SIO_UDP_NETRESET).
+    // A query responder has no connection to reset, so both reports are switched off: a reply that lands
+    // on a closed port is simply lost, as it is on Linux.
+    private const int SioUdpConnReset = unchecked((int)0x9800000C);
+    private const int SioUdpNetReset = unchecked((int)0x9800000F);
 
     // <param name="queryObserver">Optional diagnostic callback invoked for every
     // recognized A2S query as (queryType, remoteEndpoint). Pure logging hook —
     // does not affect the reply. Exceptions thrown by the observer are swallowed
     // so a logging fault can never break the responder.</param>
+    // <param name="notice">Optional callback for one plain line, at most once a minute, saying how many
+    // queries were dropped over the per-address reply budget since the last such line.</param>
     public SourceQueryServer(
         int port,
         Func<ServerInfoSnapshot> infoProvider,
         Func<IReadOnlyList<PlayerInfoEntry>> playerProvider,
         Func<IReadOnlyList<KeyValuePair<string, string>>> rulesProvider,
         Func<bool>? availabilityProvider = null,
-        Action<string, string>? queryObserver = null)
+        Action<string, string>? queryObserver = null,
+        Action<string>? notice = null)
+        : this(port, infoProvider, playerProvider, rulesProvider, availabilityProvider, queryObserver,
+            ignoreClosedPortReports: true, notice: notice)
+    {
+    }
+
+    // ignoreClosedPortReports=false leaves Windows' reports on, so a test can prove the receive loop
+    // outlives them too. limits and nowMs let a test use a small budget and its own clock.
+    internal SourceQueryServer(
+        int port,
+        Func<ServerInfoSnapshot> infoProvider,
+        Func<IReadOnlyList<PlayerInfoEntry>> playerProvider,
+        Func<IReadOnlyList<KeyValuePair<string, string>>> rulesProvider,
+        Func<bool>? availabilityProvider,
+        Action<string, string>? queryObserver,
+        bool ignoreClosedPortReports,
+        Action<string>? notice = null,
+        ReplyLimits? limits = null,
+        Func<long>? nowMs = null)
     {
         _udp = new UdpClient(port);
+        if (ignoreClosedPortReports && OperatingSystem.IsWindows())
+        {
+            // Never fatal: if a Windows build refuses either one, the receive loop below still goes
+            // straight on past each report.
+            try { _udp.Client.IOControl(SioUdpConnReset, new byte[4], null); } catch (Exception) { }
+            try { _udp.Client.IOControl(SioUdpNetReset, new byte[4], null); } catch (Exception) { }
+        }
         _infoProvider = infoProvider;
         _playerProvider = playerProvider;
         _rulesProvider = rulesProvider;
         _availabilityProvider = availabilityProvider ?? (() => true);
         _queryObserver = queryObserver;
+        _notice = notice;
+        _limits = limits ?? ReplyLimits.Default;
+        _nowMs = nowMs ?? (() => Environment.TickCount64);
     }
 
     public int BoundPort => ((IPEndPoint)_udp.Client.LocalEndPoint!).Port;
+
+    // How many receives ended in a closed-port or TTL report. Stays 0 on Windows while the reports
+    // are switched off, and on Linux, which never reports them on a receive.
+    internal int ClosedPortReports => Volatile.Read(ref _closedPortReports);
+
+    // Queries dropped over the per-address reply budget since the server started.
+    internal long RepliesRefused => Interlocked.Read(ref _repliesRefused);
+
+    // Addresses with a reply budget being tracked right now.
+    internal int TrackedAddresses => _budgets.Count;
 
     public Task StartAsync(CancellationToken ct)
     {
@@ -88,10 +142,19 @@ public sealed class SourceQueryServer : IDisposable
             try { res = await _udp.ReceiveAsync(ct).ConfigureAwait(false); }
             catch (OperationCanceledException) { return; }
             catch (ObjectDisposedException) { return; }
-            catch (System.Net.Sockets.SocketException)
+            catch (SocketException ex) when (ex.SocketErrorCode is SocketError.ConnectionReset or SocketError.NetworkReset)
             {
-                // On Windows a reply sent to a closed port makes the next receive throw. That ended
-                // the loop for good and the server stopped answering queries, with nothing logged.
+                // A report that an earlier reply landed on a closed port (Windows, where switching the
+                // reports off failed or was not asked for). The socket is fine and the next query may
+                // already be waiting, so go straight on. This used to end the loop for good, and later
+                // paused it 50 ms per report, so a burst of them kept real queries waiting for seconds.
+                Interlocked.Increment(ref _closedPortReports);
+                continue;
+            }
+            catch (SocketException)
+            {
+                // Any other receive error: a short pause so an error that repeats cannot spin the
+                // processor, then carry on answering.
                 try { await Task.Delay(50, ct).ConfigureAwait(false); }
                 catch (OperationCanceledException) { return; }
                 continue;
@@ -110,29 +173,163 @@ public sealed class SourceQueryServer : IDisposable
         }
     }
 
+    // The A2S_INFO request body: "Source Engine Query" and its terminating zero.
+    private static readonly byte[] InfoRequestBody = Encoding.ASCII.GetBytes("Source Engine Query\0");
+
     internal byte[]? HandleQuery(IPEndPoint from, byte[] payload)
     {
         if (payload.Length < 5) return null;
         var marker = BinaryPrimitives.ReadInt32LittleEndian(payload);
         if (marker != -1) return null;
-        if (!_availabilityProvider()) return null;
         var header = payload[4];
 
+        string queryType;
+        int? challenge;
         switch (header)
         {
             case 0x54:
-                NotifyObserver("A2S_INFO", from);
-                return BuildInfoReply();
+                // FF FF FF FF 'T' "Source Engine Query\0" [challenge]: the challenge is optional on the
+                // first ask; a client resends with the one it was given.
+                if (payload.Length < 5 + InfoRequestBody.Length
+                    || !payload.AsSpan(5, InfoRequestBody.Length).SequenceEqual(InfoRequestBody))
+                    return null;
+                queryType = "A2S_INFO";
+                var at = 5 + InfoRequestBody.Length;
+                challenge = payload.Length >= at + 4 ? BinaryPrimitives.ReadInt32LittleEndian(payload.AsSpan(at, 4)) : null;
+                break;
             case 0x55:
-                if (payload.Length < 9) return null;
-                NotifyObserver("A2S_PLAYER", from);
-                return BuildPlayerOrRulesReply(from, BinaryPrimitives.ReadInt32LittleEndian(payload.AsSpan(5, 4)), isRules: false);
             case 0x56:
                 if (payload.Length < 9) return null;
-                NotifyObserver("A2S_RULES", from);
-                return BuildPlayerOrRulesReply(from, BinaryPrimitives.ReadInt32LittleEndian(payload.AsSpan(5, 4)), isRules: true);
+                queryType = header == 0x55 ? "A2S_PLAYER" : "A2S_RULES";
+                challenge = BinaryPrimitives.ReadInt32LittleEndian(payload.AsSpan(5, 4));
+                break;
+            default:
+                return null;
         }
-        return null;
+
+        NotifyObserver(queryType, from);
+        var address = from.Address.IsIPv4MappedToIPv6 ? from.Address.MapToIPv4() : from.Address;
+        if (!TakeReplyBudget(address)) return null;
+
+        // No valid challenge: the 9-byte challenge reply, and nothing else is looked at (so a flood of
+        // forged asks never reaches the game-process check below).
+        if (challenge is not { } c || c == -1 || !ChallengeIsValid(address, c))
+            return BuildChallengeReply(address);
+
+        if (!_availabilityProvider()) return null;
+        return header switch
+        {
+            0x54 => BuildInfoReply(),
+            0x55 => BuildPlayerOrRulesReply(isRules: false),
+            _ => BuildPlayerOrRulesReply(isRules: true),
+        };
+    }
+
+    // A challenge lives for one to two windows of this length, then the asker is simply given a new one.
+    private const long ChallengeWindowMs = 30_000;
+
+    internal int ChallengeFor(IPAddress address, long window)
+    {
+        Span<byte> input = stackalloc byte[24];
+        if (!address.TryWriteBytes(input, out var written)) written = 0;
+        BinaryPrimitives.WriteInt64LittleEndian(input.Slice(16), window);
+        Span<byte> mac = stackalloc byte[32];
+        HMACSHA256.HashData(_challengeKey, input, mac);
+        var value = BinaryPrimitives.ReadInt32LittleEndian(mac);
+        // -1 means "send me a challenge" in a request, so it is never handed out as one.
+        return value == -1 ? int.MaxValue : value;
+    }
+
+    private long CurrentWindow() => _nowMs() / ChallengeWindowMs;
+
+    private bool ChallengeIsValid(IPAddress address, int challenge)
+    {
+        var window = CurrentWindow();
+        return challenge == ChallengeFor(address, window) || challenge == ChallengeFor(address, window - 1);
+    }
+
+    private byte[] BuildChallengeReply(IPAddress address)
+    {
+        var reply = new byte[9];
+        BinaryPrimitives.WriteInt32LittleEndian(reply, -1);
+        reply[4] = 0x41;                              // A = challenge
+        BinaryPrimitives.WriteInt32LittleEndian(reply.AsSpan(5), ChallengeFor(address, CurrentWindow()));
+        return reply;
+    }
+
+    // Every 10 seconds of traffic, addresses whose budget has refilled (quiet for Burst / PerSecond seconds,
+    // 4 s by default) are dropped, so the table only holds addresses that asked in the last few seconds.
+    private const long IdleSweepIntervalMs = 10_000;
+
+    // Each address may have Burst replies at once, refilled at PerSecond. The table never holds more than
+    // MaxTrackedAddresses: quiet addresses are dropped on the 10-second sweep and again whenever the table
+    // is full, and when it is full of busy addresses (thousands of different senders inside a few seconds
+    // is a flood, not players) a NEW address is refused, never added. Addresses already in the table keep
+    // their budget through a flood.
+    private bool TakeReplyBudget(IPAddress address)
+    {
+        var now = _nowMs();
+        if (_lastIdleSweepMs == long.MinValue) _lastIdleSweepMs = now;
+        else if (now - _lastIdleSweepMs >= IdleSweepIntervalMs)
+        {
+            _lastIdleSweepMs = now;
+            RemoveRefilledBudgets(now);
+        }
+        if (!_budgets.TryGetValue(address, out var budget))
+        {
+            if (_budgets.Count >= _limits.MaxTrackedAddresses) SweepRefilledBudgets(now);
+            if (_budgets.Count >= _limits.MaxTrackedAddresses) return Refuse(now);
+            budget = new ReplyBudget { Tokens = _limits.Burst, LastMs = now };
+            _budgets[address] = budget;
+        }
+
+        var elapsed = Math.Max(0, now - budget.LastMs);
+        budget.Tokens = Math.Min(_limits.Burst, budget.Tokens + elapsed * _limits.PerSecond / 1000.0);
+        budget.LastMs = now;
+        if (budget.Tokens < 1) return Refuse(now);
+        budget.Tokens -= 1;
+        return true;
+    }
+
+    private void SweepRefilledBudgets(long now)
+    {
+        // At most four sweeps a second, so a flood cannot make every new sender pay for a full walk.
+        if (_lastSweepMs != long.MinValue && now - _lastSweepMs < 250) return;
+        _lastSweepMs = now;
+        RemoveRefilledBudgets(now);
+    }
+
+    private void RemoveRefilledBudgets(long now)
+    {
+        var refillMs = (long)Math.Ceiling(_limits.Burst * 1000.0 / _limits.PerSecond);
+        List<IPAddress>? idle = null;
+        foreach (var (address, budget) in _budgets)
+        {
+            if (now - budget.LastMs >= refillMs) (idle ??= new List<IPAddress>()).Add(address);
+        }
+        if (idle is null) return;
+        foreach (var address in idle) _budgets.Remove(address);
+    }
+
+    private bool Refuse(long now)
+    {
+        Interlocked.Increment(ref _repliesRefused);
+        if (_noticeWindowStartMs == long.MinValue || now - _noticeWindowStartMs >= 60_000)
+        {
+            if (_refusedThisWindow > 0 && _notice is not null)
+            {
+                try
+                {
+                    _notice($"A2S query: {_refusedThisWindow} asks went unanswered since the last note because their " +
+                            $"address was over its reply limit ({_budgets.Count} addresses tracked now)");
+                }
+                catch { /* logging must never break the responder */ }
+            }
+            _noticeWindowStartMs = now;
+            _refusedThisWindow = 0;
+        }
+        _refusedThisWindow++;
+        return false;
     }
 
     private void NotifyObserver(string queryType, IPEndPoint from)
@@ -179,30 +376,8 @@ public sealed class SourceQueryServer : IDisposable
         return ms.ToArray();
     }
 
-    private byte[] BuildPlayerOrRulesReply(IPEndPoint from, int challenge, bool isRules)
+    private byte[] BuildPlayerOrRulesReply(bool isRules)
     {
-        var now = Clock.GetUtcNow();
-        if (challenge == -1)
-        {
-            var issued = _challengeRng.Next();
-            IssueChallenge(from, issued, now);
-            using var msc = new MemoryStream();
-            using var wc = new BinaryWriter(msc);
-            wc.Write(-1);
-            wc.Write((byte)0x41);                     // A = challenge
-            wc.Write(issued);
-            return msc.ToArray();
-        }
-        if (!_challenges.TryGetValue(from, out var node))
-            return Array.Empty<byte>();
-        if (now - node.Value.IssuedAt > ChallengeLifetime)
-        {
-            ForgetChallenge(node);
-            return Array.Empty<byte>();
-        }
-        if (node.Value.Value != challenge)
-            return Array.Empty<byte>();
-
         using var ms = new MemoryStream();
         using var w = new BinaryWriter(ms);
         w.Write(-1);
@@ -235,23 +410,6 @@ public sealed class SourceQueryServer : IDisposable
         return ms.ToArray();
     }
 
-    private void IssueChallenge(IPEndPoint from, int value, DateTimeOffset now)
-    {
-        if (_challenges.TryGetValue(from, out var previous)) ForgetChallenge(previous);
-        _challenges[from] = _challengeOrder.AddLast(new IssuedChallenge(from, value, now));
-        while (_challengeOrder.First is { } oldest
-               && (now - oldest.Value.IssuedAt > ChallengeLifetime || _challenges.Count > MaxChallenges))
-        {
-            ForgetChallenge(oldest);
-        }
-    }
-
-    private void ForgetChallenge(LinkedListNode<IssuedChallenge> node)
-    {
-        _challengeOrder.Remove(node);
-        _challenges.Remove(node.Value.From);
-    }
-
     private static void WriteCString(BinaryWriter w, string value)
     {
         w.Write(Encoding.UTF8.GetBytes(value));
@@ -277,3 +435,20 @@ public readonly record struct PlayerInfoEntry(
     string Name,
     int Score,
     float ConnectSeconds);
+
+/// <summary>
+/// The per-address reply budget: <see cref="Burst"/> replies at once, refilled at <see cref="PerSecond"/>,
+/// for at most <see cref="MaxTrackedAddresses"/> addresses seen in the last few seconds. The default leaves
+/// a player's app (one ask every 30 seconds, two replies each), the hosting panel's poll and the public
+/// server trackers far inside it.
+/// </summary>
+internal sealed record ReplyLimits(int Burst, double PerSecond, int MaxTrackedAddresses)
+{
+    public static ReplyLimits Default { get; } = new(Burst: 20, PerSecond: 5, MaxTrackedAddresses: 8192);
+}
+
+internal sealed class ReplyBudget
+{
+    public double Tokens;
+    public long LastMs;
+}

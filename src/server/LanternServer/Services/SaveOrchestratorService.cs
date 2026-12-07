@@ -209,6 +209,9 @@ public sealed class SaveOrchestratorService : IHostedService, IDisposable
     }
 
     private const string AutomaticRequester = "auto:filewatcher";
+
+    // Rows rotation has left alone, so each is named in the log once per process, not on every pass.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _leftByRotation = new(StringComparer.Ordinal);
     private const string AutomaticIdPrefix = "auto-";
 
     // Only a backup stamped as automatic when it was taken may expire. One asked for, an upload, a copy taken before a
@@ -230,15 +233,20 @@ public sealed class SaveOrchestratorService : IHostedService, IDisposable
                 var ageSeconds = nowUnix - s.TakenUnix;
                 var maxSeconds = s.RetentionDays * 86_400;
                 if (ageSeconds <= maxSeconds) continue;
-                if (File.Exists(s.FilePath))
+                // Only a plain file directly in the backup folder is ever removed. A row whose stored path is
+                // anywhere else, or is a link, keeps its file AND its row: a removal has no undo.
+                var outcome = FolderBoundDelete.TryDelete(_opts.SaveDir, s.FilePath, out var why);
+                if (outcome == FolderBoundDelete.Outcome.Refused)
                 {
-                    try { File.Delete(s.FilePath); }
-                    catch (Exception ex)
-                    {
-                        // Keep the row while its zip is still there; the next pass tries again.
-                        _log.LogWarning(ex, "Snapshot rotation could not delete {Path}", s.FilePath);
-                        continue;
-                    }
+                    if (_leftByRotation.TryAdd(s.SnapshotId, 0))
+                        _log.LogWarning("Backup rotation left {Id}: {Why} ({Path})", s.SnapshotId, why, s.FilePath);
+                    continue;
+                }
+                if (outcome == FolderBoundDelete.Outcome.Failed)
+                {
+                    // Keep the row while its zip is still there; the next pass tries again.
+                    _log.LogWarning("Snapshot rotation could not delete {Path}: {Why}", s.FilePath, why);
+                    continue;
                 }
                 // The zip is gone (deleted now or earlier), so the row goes too: a row without its
                 // file kept listing a snapshot that could not be downloaded or restored.

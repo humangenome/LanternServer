@@ -250,7 +250,8 @@ internal static class HttpBodyReader
         }
     }
 
-    /// <summary>Removes upload temp files a crash left behind (older than <paramref name="olderThan"/>).</summary>
+    /// <summary>Removes upload temp files a crash left behind (older than <paramref name="olderThan"/>): only plain
+    /// files directly in <paramref name="tempDir"/>, never a link (<see cref="FolderBoundDelete"/>).</summary>
     internal static int SweepStale(string tempDir, TimeSpan olderThan, DateTime utcNow)
     {
         int removed = 0;
@@ -261,7 +262,8 @@ internal static class HttpBodyReader
             {
                 try
                 {
-                    if (utcNow - File.GetLastWriteTimeUtc(f) > olderThan) { File.Delete(f); removed++; }
+                    if (utcNow - File.GetLastWriteTimeUtc(f) > olderThan &&
+                        FolderBoundDelete.TryDelete(tempDir, f, out _) == FolderBoundDelete.Outcome.Deleted) removed++;
                 }
                 catch { }
             }

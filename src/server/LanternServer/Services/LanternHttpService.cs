@@ -68,7 +68,7 @@ public sealed class LanternHttpService : BackgroundService
     // valid request inside the 5-minute replay window can't be re-sent to
     // double-trigger a restore or pile up snapshots.
     private readonly SignatureReplayCache _replay = new(ReplayWindowSeconds);
-    private static readonly string UploadTempDir = Path.Combine(Path.GetTempPath(), "lantern-uploads");
+    private static readonly string UploadTempDir = ServerFolders.CurrentUploadDir();
     private HttpListener? _listener;
 
     public LanternHttpService(
@@ -253,6 +253,9 @@ public sealed class LanternHttpService : BackgroundService
 
         _log.LogDebug("HTTP request {Method} {Path} from {Remote}", method, path, remote);
 
+        // A signed route's body on disk. Each route disposes it; the finally below disposes it
+        // again (a no-op then), so a route that throws never leaves the upload in the temp folder.
+        BufferedBody? signedBody = null;
         try
         {
             res.Headers["X-Lantern-Instance"] = _identity.InstanceId;
@@ -456,6 +459,7 @@ public sealed class LanternHttpService : BackgroundService
             // no base64-via-header round trip (used to triple the memory
             // footprint per upload).
             var (body, status, error) = await AuthorizeAndReadBodyAsync(req, ct).ConfigureAwait(false);
+            signedBody = body;
             if (body is null)
             {
                 // Refused before (or instead of) reading the rest of the body:
@@ -644,12 +648,14 @@ public sealed class LanternHttpService : BackgroundService
             _log.LogError(ex, "HTTP {Method} {Path} threw", method, path);
             try
             {
-                await WriteJsonAsync(res, 500, new { error = ex.Message });
+                // Never the exception's text: it can carry a path on this machine.
+                await WriteJsonAsync(res, 500, new { error = "internal error" });
             }
             catch { }
         }
         finally
         {
+            signedBody?.Dispose();
             try { _log.LogDebug("HTTP response {Method} {Path} -> {Status}", method, path, res.StatusCode); }
             catch { }
             try { res.Close(); } catch { }

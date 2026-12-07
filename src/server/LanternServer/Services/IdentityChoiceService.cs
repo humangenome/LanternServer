@@ -307,17 +307,19 @@ public sealed class IdentityChoiceService
         }
     }
 
+    // Only plain marker files directly in the marker folder are removed, never a link (FolderBoundDelete).
     private void SweepStaleMarkers(string directory, long now)
     {
         var cutoff = DateTimeOffset.FromUnixTimeSeconds(now - ReplayRetentionSeconds).UtcDateTime;
         try
         {
+            var folder = Path.GetFullPath(directory);
             foreach (var path in Directory.EnumerateFiles(directory, "identity-choice-*", SearchOption.TopDirectoryOnly)
                          .Concat(Directory.EnumerateFiles(directory, "join-pass-*", SearchOption.TopDirectoryOnly)))
             {
                 try
                 {
-                    if (File.GetLastWriteTimeUtc(path) < cutoff) File.Delete(path);
+                    if (File.GetLastWriteTimeUtc(path) < cutoff) FolderBoundDelete.TryDelete(folder, Path.GetFullPath(path), out _);
                 }
                 catch (IOException) { }
                 catch (UnauthorizedAccessException) { }

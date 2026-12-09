@@ -343,6 +343,28 @@ public sealed class SaveOrchestratorService : IHostedService, IDisposable
         });
     }
 
+    /// <summary>The upload has no save folder with a non-empty World.csav directly inside it at its top.</summary>
+    internal const string ImportNoSaveFolder = "no_save_folder";
+
+    /// <summary>The upload could not be opened as a zip.</summary>
+    internal const string ImportNotAZip = "not_a_zip";
+
+    /// <summary>
+    /// Why an uploaded zip cannot become the world, as a fixed code the app turns into its own words,
+    /// or null when its shape is right. Never a path or an exception text: the answer goes over the wire.
+    /// </summary>
+    internal static string? ImportZipProblem(string zipPath)
+    {
+        try
+        {
+            return ZipHasValidSaveTree(zipPath) ? null : ImportNoSaveFolder;
+        }
+        catch (Exception)
+        {
+            return ImportNotAZip;
+        }
+    }
+
     private static async Task<string> Sha256OfAsync(string path, CancellationToken ct)
     {
         await using var f = File.OpenRead(path);

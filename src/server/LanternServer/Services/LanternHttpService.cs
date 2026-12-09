@@ -601,6 +601,18 @@ public sealed class LanternHttpService : BackgroundService
                     await WriteJsonAsync(res, 400, new { error = "empty body" });
                     return;
                 }
+                // A zip of the wrong shape is refused here, before the restore touches anything, with
+                // a fixed reason the app turns into words that say what the zip needs. Up to 0.1.138 it
+                // came back as a bare 500 and the owner saw only "Import failed.". Older apps still see
+                // a failure (any non-2xx), so their line does not change.
+                var problem = SaveOrchestratorService.ImportZipProblem(body.TempPath);
+                if (problem is not null)
+                {
+                    _log.LogWarning("Import refused before the restore: {Problem}", problem);
+                    body.Dispose();
+                    await WriteJsonAsync(res, 400, new { ok = false, error = problem });
+                    return;
+                }
                 var ok = await _saves.RestoreFromZipPathAsync(
                     body.TempPath, "http-api", "snapshot.import_restore", ct).ConfigureAwait(false);
                 body.Dispose();

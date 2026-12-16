@@ -31,7 +31,6 @@ Loads UE4SS Lua and native mods from the server's `ue4ss\Mods` folder. The Lante
 
 ## Requirements
 
-- Players: the Steam version of Grounded 2 on a Windows PC and the [Lantern app](https://github.com/HumanGenome/Lantern)
 - Building this source: the .NET 10 SDK
 
 ## Install

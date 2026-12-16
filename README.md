@@ -46,7 +46,7 @@ Players connect with the Lantern app to `<host>:<GameplayPort>` of a running ser
 
 ## Ports
 
-The Lantern app finds the other ports from the gameplay port at these offsets, so keep the offsets when you change the gameplay port. Players can't join while +4 is closed.
+The Lantern app finds the other ports from the gameplay port at these offsets, so keep the offsets when you change the gameplay port. Players can't join while +4 is closed: the app checks the server there first.
 
 | Offset | Default | Purpose | Proto |
 |--------|---------|---------|-------|
@@ -54,11 +54,11 @@ The Lantern app finds the other ports from the gameplay port at these offsets, s
 | +1 | 7778 | Reserved, unused | none |
 | +2 | 7779 | Server query (Source A2S) | UDP |
 | +3 | 7780 | RCON (Source RCON) | TCP |
-| +4 | 7781 | HTTP API: the app checks the server here before it joins, and the World window uses it | TCP |
+| +4 | 7781 | HTTP API, for the Lantern app | TCP |
 
 ## Server settings
 
-LanternServer reads `appsettings.json` next to `LanternServer.exe`, under the `Lantern` section. At minimum set `InstanceId`, `GameplayPort`, `QueryPort`, `RconPort`, `HttpPort`, `RconPassword` and `ServerName`. Every setting is in the [admin guide](https://github.com/HumanGenome/Lantern/blob/main/docs/ADMIN.md#settings).
+LanternServer reads `appsettings.json` next to `LanternServer.exe`, under the `Lantern` section. At minimum set `InstanceId`, `GameplayPort`, `QueryPort`, `RconPort`, `HttpPort`, `RconPassword` and `ServerName`. The settings are explained in the [admin guide](https://github.com/HumanGenome/Lantern/blob/main/docs/ADMIN.md#settings).
 
 ## Layout
 

@@ -27,7 +27,7 @@ RCON with `help`, `status`, `players`, `ping`, `save snapshot` and `save list`. 
 Health, info, players, the mod list, the password check the Lantern app makes before it starts the game, map state, and backup list, download, restore and upload. Admin routes are signed with a key made from the RCON password.
 
 ### 🧩 Mods
-Loads UE4SS Lua and native mods from the server's `ue4ss\Mods` folder and lists them for the Lantern app.
+Loads UE4SS Lua and native mods from the server's `ue4ss\Mods` folder. The Lantern app shows players the mods you list in the `Mods` settings ([how to](https://github.com/HumanGenome/Lantern/blob/main/docs/MODS.md#list-your-mods-in-the-app)).
 
 ## Requirements
 

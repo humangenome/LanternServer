@@ -58,19 +58,20 @@ The Lantern app finds the other ports from the gameplay port at these offsets, s
 
 ## Server settings
 
-LanternServer reads `appsettings.json` next to `LanternServer.exe`, under the `Lantern` section. At minimum set `InstanceId`, `GameplayPort` (and the other ports at their offsets), `RconPassword` and `ServerName`. `Mods` settings nest under the `Lantern` block, not at the top level.
+LanternServer reads `appsettings.json` next to `LanternServer.exe`, under the `Lantern` section. At minimum set `InstanceId`, `GameplayPort`, `QueryPort`, `RconPort`, `HttpPort`, `RconPassword` and `ServerName`. Every setting is in the [admin guide](https://github.com/HumanGenome/Lantern/blob/main/docs/ADMIN.md#settings).
 
 ## Layout
 
-- `src/server/LanternServer`: control service, HTTP admin API, runtime watch
+- `src/server/LanternServer`: the server program: HTTP API, console commands, backups
 - `src/server/Lantern.Rcon`: Source RCON server
 - `src/server/Lantern.SourceQuery`: Source A2S query responder
 - `src/server/Lantern.Persistence`: save and snapshot storage
-- `src/shared/Lantern.Abstractions`, `src/shared/Lantern.Protocol`: shared contracts
+- `src/shared/Lantern.Abstractions`, `src/shared/Lantern.Protocol`: code shared with the app
+- `tests`: unit tests
 
 ## Build
 
-```bash
+```powershell
 dotnet build src/server/LanternServer/LanternServer.csproj -c Release
 ```
 
@@ -84,4 +85,4 @@ Lantern is an independent community project. It is not affiliated with, endorsed
 
 ## License
 
-See [LICENSE](LICENSE).
+[MIT](LICENSE).

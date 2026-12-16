@@ -1,3 +1,6 @@
+using System.Security.Cryptography;
+using System.Text;
+
 namespace LanternServer.Static;
 
 /// <summary>
@@ -10,6 +13,9 @@ namespace LanternServer.Static;
 /// Basemap capture (top-down screenshot of Augusta_Main) is a follow-on; until
 /// it lands the page draws a gradient + grid so the dots have spatial
 /// context.
+///
+/// Rows are built with createElement and textContent. The page is served
+/// with <see cref="ContentSecurityPolicy"/>.
 /// </summary>
 internal static class MapSpa
 {
@@ -22,15 +28,40 @@ internal static class MapSpa
     /// </summary>
     public const double InitialHalfExtent = 8000.0;
 
-    public static string Render()
+    // Built once: the tuning constants are inlined into the JS so the SPA has no
+    // extra bootstrap step. Line ends are LF so the hashes below match what a
+    // browser hashes (its parser turns CRLF into LF).
+    private static readonly string Page = HtmlTemplate
+        .Replace("\r\n", "\n")
+        .Replace("__POLL_INTERVAL_MS__", PollIntervalMs.ToString(System.Globalization.CultureInfo.InvariantCulture))
+        .Replace("__INITIAL_HALF_EXTENT__", InitialHalfExtent.ToString("R", System.Globalization.CultureInfo.InvariantCulture));
+
+    /// <summary>
+    /// Content-Security-Policy for the page: nothing is allowed but its own
+    /// inline style and script (pinned by SHA-256) and the state poll back to
+    /// this server. No images, fonts, frames or other script sources.
+    /// </summary>
+    public static readonly string ContentSecurityPolicy =
+        "default-src 'none'; " +
+        "script-src " + InlineSha256(Page, "script") + "; " +
+        "style-src " + InlineSha256(Page, "style") + "; " +
+        "connect-src 'self'; " +
+        "base-uri 'none'; " +
+        "form-action 'none'";
+
+    public static string Render() => Page;
+
+    /// <summary>The CSP hash source of the page's one inline element of this tag.</summary>
+    internal static string InlineSha256(string page, string tag)
     {
-        // Inline the tuning constants into the JS so the SPA has no extra
-        // bootstrap step. Keep this method static + cached if it ever
-        // becomes hot — for now it's called once per /map/ GET, which is
-        // an idle browser refresh frequency.
-        return HtmlTemplate
-            .Replace("__POLL_INTERVAL_MS__", PollIntervalMs.ToString(System.Globalization.CultureInfo.InvariantCulture))
-            .Replace("__INITIAL_HALF_EXTENT__", InitialHalfExtent.ToString("R", System.Globalization.CultureInfo.InvariantCulture));
+        var open = "<" + tag + ">";
+        var close = "</" + tag + ">";
+        var start = page.IndexOf(open, StringComparison.Ordinal);
+        var end = start < 0 ? -1 : page.IndexOf(close, start, StringComparison.Ordinal);
+        if (start < 0 || end < 0 || page.IndexOf(open, end, StringComparison.Ordinal) >= 0)
+            throw new InvalidOperationException($"map page must hold exactly one <{tag}> element");
+        var body = page.Substring(start + open.Length, end - start - open.Length);
+        return "'sha256-" + Convert.ToBase64String(SHA256.HashData(Encoding.UTF8.GetBytes(body))) + "'";
     }
 
     private const string HtmlTemplate = """
@@ -162,27 +193,42 @@ internal static class MapSpa
     }
   }
 
+  function textSpan(cls, text) {
+    var span = document.createElement('span');
+    span.className = cls;
+    span.textContent = text;
+    return span;
+  }
+
+  function setStatus(cls, text) {
+    hudStatus.textContent = '';
+    hudStatus.appendChild(textSpan(cls, text));
+  }
+
   function renderHud() {
     hudCount.textContent = state.players.length;
     hudWorld.textContent = (state.world && state.world.name) || '—';
     if (lastError) {
-      hudStatus.innerHTML = '<span class="err">' + lastError + '</span>';
+      setStatus('err', String(lastError));
     } else if (state.stale) {
-      hudStatus.innerHTML = '<span class="warn">stale</span>';
+      setStatus('warn', 'stale');
     } else if (state.unix_ms) {
-      hudStatus.innerHTML = '<span class="ok">live</span>';
+      setStatus('ok', 'live');
     } else {
       hudStatus.textContent = '—';
     }
 
-    var rows = '';
+    listEl.textContent = '';
     for (var i = 0; i < state.players.length; i++) {
       var p = state.players[i];
-      rows += '<div class="p"><span class="dot"></span><span class="name">'
-        + (p.name || 'player') + '</span> <span class="coord">'
-        + Math.round(p.x) + ',' + Math.round(p.y) + '</span></div>';
+      var row = document.createElement('div');
+      row.className = 'p';
+      row.appendChild(textSpan('dot', ''));
+      row.appendChild(textSpan('name', String(p.name || 'player')));
+      row.appendChild(document.createTextNode(' '));
+      row.appendChild(textSpan('coord', Math.round(p.x) + ',' + Math.round(p.y)));
+      listEl.appendChild(row);
     }
-    listEl.innerHTML = rows;
   }
 
   function poll() {

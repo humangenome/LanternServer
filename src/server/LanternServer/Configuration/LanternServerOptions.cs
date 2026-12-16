@@ -34,11 +34,34 @@ public sealed class LanternServerOptions
     public int HttpPort { get; set; } = 27019;
 
     /// <summary>
-    /// Maximum upload size for snapshot import / restore. Grounded 2 worlds
-    /// are typically &lt; 200 MB; cap at 2 GB by default to reject malformed
-    /// or hostile uploads without exhausting RAM.
+    /// Maximum upload size for snapshot import / restore. The largest real Grounded 2 world seen (November 2026)
+    /// was under 40 MB zipped; 512 MB refuses malformed or hostile uploads long before they cost the machine's
+    /// disk or memory.
     /// </summary>
-    public long MaxUploadBytes { get; set; } = 2L * 1024 * 1024 * 1024;
+    public long MaxUploadBytes { get; set; } = 512L * 1024 * 1024;
+
+    /// <summary>
+    /// What a world zip (a stored backup's restore or an uploaded world) may unpack to, checked from the zip's own
+    /// list of entries before the game is stopped and before anything is written: all entries together, the number
+    /// of entries, any one entry, and the free space the unpack must leave on the drive the save folder really lives
+    /// on. A small zip can unpack to far more than its upload size and fill the disk every server on the machine
+    /// shares. A real Grounded 2 save folder is far below these (the largest seen in November 2026 was under 40 MB
+    /// zipped, a few hundred files), and a world compresses well, so 4 GB is far more than any upload of
+    /// <see cref="MaxUploadBytes"/> holds in practice.
+    /// </summary>
+    public long MaxRestoreUnpackedBytes { get; set; } = 4L * 1024 * 1024 * 1024;
+
+    /// <summary>See <see cref="MaxRestoreUnpackedBytes"/>.</summary>
+    public int MaxRestoreEntries { get; set; } = 10_000;
+
+    /// <summary>See <see cref="MaxRestoreUnpackedBytes"/>.</summary>
+    public long MaxRestoreEntryBytes { get; set; } = 2L * 1024 * 1024 * 1024;
+
+    /// <summary>
+    /// See <see cref="MaxRestoreUnpackedBytes"/>: the room the unpack must leave free. The free space is read for
+    /// every restore whatever this is; when it cannot be read, the restore is refused before the game is stopped.
+    /// </summary>
+    public long RestoreFreeSpaceFloorBytes { get; set; } = 2L * 1024 * 1024 * 1024;
 
     public string RconPassword { get; set; } = "";
 

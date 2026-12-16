@@ -46,6 +46,44 @@ public sealed class SaveOrchestratorService : IHostedService, IDisposable
 
     public LanternDb Database => _db;
 
+    /// <summary>Free bytes on the drive that really holds a path, or null when it cannot be read (tests replace it).</summary>
+    internal Func<string, long?> FreeSpaceProbe { get; set; } = RestoreZipLimits.FreeBytesOf;
+
+    private RestoreZipLimits.Caps RestoreCaps => new(
+        _opts.MaxRestoreUnpackedBytes, _opts.MaxRestoreEntries, _opts.MaxRestoreEntryBytes, _opts.RestoreFreeSpaceFloorBytes);
+
+    // The free space on the drive the Saved folder (where the unpack and the swap happen) really lives on, links
+    // followed. Read for every restore; null when it cannot be read, and the restore is then refused.
+    private long? RestoreFreeBytes()
+    {
+        var saved = Path.GetDirectoryName(GameSaveTree);
+        if (string.IsNullOrEmpty(saved)) return null;
+        try { return FreeSpaceProbe(saved); }
+        catch (Exception) { return null; }
+    }
+
+    /// <summary>
+    /// Why a world zip may not be restored, read from the zip before anything is stopped or written, or null when it
+    /// may: the caps and names from its list of entries and the free space on the drive
+    /// (<see cref="RestoreZipLimits.CheckBeforeUnpack"/>), then one read of its data that writes nothing
+    /// (<see cref="RestoreZipLimits.CheckStatedSizesHold"/>). A zip that cannot be opened or read is refused too.
+    /// </summary>
+    internal string? RestoreZipProblem(string zipPath)
+    {
+        var tail = RestoreZipLimits.CheckListFromTail(zipPath, _opts.MaxRestoreEntries);
+        if (tail is not null) return tail;
+        try
+        {
+            using var archive = ZipFile.OpenRead(zipPath);
+            return RestoreZipLimits.CheckBeforeUnpack(archive, RestoreCaps, RestoreFreeBytes())
+                ?? RestoreZipLimits.CheckStatedSizesHold(archive);
+        }
+        catch (Exception)
+        {
+            return "could not be opened or read as a zip";
+        }
+    }
+
     public Task StartAsync(CancellationToken _)
     {
         _log.LogInformation("Save orchestrator ready; db={Path}, save_dir={Dir}, snapshots_enabled={Enabled}",
@@ -332,6 +370,9 @@ public sealed class SaveOrchestratorService : IHostedService, IDisposable
 
     internal static bool ZipHasValidSaveTree(string zipPath)
     {
+        // Opening reads the zip's whole list of entries into memory, so its size is read from the tail first.
+        var tail = RestoreZipLimits.CheckListFromTail(zipPath, int.MaxValue);
+        if (tail is not null) throw new InvalidDataException("The zip " + tail);
         using var probe = ZipFile.OpenRead(zipPath);
         return probe.Entries.Any(entry =>
         {
@@ -355,6 +396,8 @@ public sealed class SaveOrchestratorService : IHostedService, IDisposable
     /// </summary>
     internal static string? ImportZipProblem(string zipPath)
     {
+        // A zip whose tail records refuse it (ZipHasValidSaveTree reads them before opening) answers not_a_zip: the
+        // app has no words of its own for it, so it keeps its own line.
         try
         {
             return ZipHasValidSaveTree(zipPath) ? null : ImportNoSaveFolder;
@@ -419,6 +462,15 @@ public sealed class SaveOrchestratorService : IHostedService, IDisposable
             return false;
         }
 
+        // Before anything opens the zip (opening reads its whole list of entries into memory): the size of that list
+        // and the records at its tail, read from the file itself.
+        var tail = RestoreZipLimits.CheckListFromTail(zipPath, _opts.MaxRestoreEntries);
+        if (tail is not null)
+        {
+            _log.LogWarning("Restore refused before stopping the game: zip {Path} {Why}", zipPath, tail);
+            return false;
+        }
+
         // Reject the wrong folder before taking the server down. The archive must
         // contain the contents of Saved\Grounded2: <save-folder>\World.csav.
         try
@@ -432,6 +484,19 @@ public sealed class SaveOrchestratorService : IHostedService, IDisposable
         catch (Exception ex)
         {
             _log.LogWarning(ex, "Restore rejected: zip {Path} could not be opened", zipPath);
+            return false;
+        }
+
+        // Everything else a zip is refused for, checked before anything is stopped or written (the same set as the
+        // sibling servers): what it unpacks to, counted from its list of entries (a small zip can unpack to
+        // far more than its upload size and fill the drive every server on the machine shares), the free space that
+        // would leave (unreadable = refused), an entry whose path leaves the folder or whose name Windows would not
+        // store as a plain file, and, in one read of the data that writes nothing, an entry whose data is not the
+        // size it states or fails its checksum.
+        var problem = RestoreZipProblem(zipPath);
+        if (problem is not null)
+        {
+            _log.LogWarning("Restore refused before stopping the game: zip {Path} {Why}", zipPath, problem);
             return false;
         }
 
@@ -496,10 +561,11 @@ public sealed class SaveOrchestratorService : IHostedService, IDisposable
             try
             {
                 Directory.CreateDirectory(stagingDir);
-                // .NET 5+ ZipFile.ExtractToDirectory validates entries don't
-                // escape the destination (zip-slip is rejected with an
-                // IOException), so the staging dir is the canonical sandbox.
-                System.IO.Compression.ZipFile.ExtractToDirectory(zipPath, stagingDir, overwriteFiles: true);
+                // The checks above run again here, the free space read again after the pre-restore copy. Entries may
+                // not escape the staging dir (zip-slip is an IOException), nothing is written through a link, and the
+                // unpack stops the moment it writes more than the caps allow, whatever sizes the zip states; the
+                // staging dir is the sandbox and is removed on any failure below.
+                RestoreZipLimits.ExtractWithinCaps(zipPath, stagingDir, RestoreCaps, RestoreFreeBytes());
                 if (!HasNonEmptyWorld(stagingDir))
                     throw new InvalidDataException("Extracted restore contains no non-empty World.csav");
 
